@@ -1,0 +1,122 @@
+name: Temporary Gigamail redirect diagnostic
+
+on:
+  push:
+    branches:
+      - tmp-gigamail-redirect-test-20260825
+
+permissions:
+  contents: read
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Run DNS, redirect and origin checks
+        shell: bash
+        run: |
+          set -u
+
+          redact_headers() {
+            sed -E \
+              -e 's/^([Ss]et-[Cc]ookie:[[:space:]]*[^=;]+)=([^;]*)/\1=<redacted>/' \
+              -e 's/^([Cc]ookie:[[:space:]]*).*/\1<redacted>/'
+          }
+
+          one_request() {
+            local label="$1"
+            shift
+            echo
+            echo "===== ${label} ====="
+            curl --silent --show-error --connect-timeout 10 --max-time 30 \
+              --request GET --max-redirs 0 --dump-header - --output /dev/null "$@" 2>&1 \
+              | redact_headers || true
+          }
+
+          follow_request() {
+            local label="$1"
+            shift
+            echo
+            echo "===== ${label} (follow redirects) ====="
+            curl --silent --show-error --verbose --location --max-redirs 30 \
+              --connect-timeout 10 --max-time 60 --output /dev/null "$@" 2>&1 \
+              | grep -E '^(\* Connected to|\* Issue another request|> (GET|HEAD|POST|Host:)|< HTTP/|< [Ll]ocation:|< [Ss]erver:|< [Cc][Ff]-[Rr]ay:|< [Cc][Ff]-[Cc]ache-[Ss]tatus:|< [Cc]ache-[Cc]ontrol:|< [Ss]et-[Cc]ookie:)' \
+              | redact_headers || true
+            curl --silent --show-error --location --max-redirs 30 \
+              --connect-timeout 10 --max-time 60 --output /dev/null \
+              --write-out 'final_url=%{url_effective}\nfinal_code=%{http_code}\nredirects=%{num_redirects}\nremote_ip=%{remote_ip}\nhttp_version=%{http_version}\n' "$@" || true
+          }
+
+          echo '===== UTC time ====='
+          date -u --iso-8601=seconds
+
+          echo
+          echo '===== DNS ====='
+          echo '-- gigamail.nl A'; dig +short A gigamail.nl || true
+          echo '-- gigamail.nl AAAA'; dig +short AAAA gigamail.nl || true
+          echo '-- www.gigamail.nl A'; dig +short A www.gigamail.nl || true
+          echo '-- www.gigamail.nl AAAA'; dig +short AAAA www.gigamail.nl || true
+          echo '-- gigamail.nl MX'; dig +short MX gigamail.nl || true
+          echo '-- origin PTR'; dig +short -x 37.148.194.24 || true
+
+          one_request 'Public HTTPS apex' https://gigamail.nl/
+          one_request 'Public HTTP apex' http://gigamail.nl/
+          one_request 'Public HTTPS www' https://www.gigamail.nl/
+          one_request 'Public HTTP www' http://www.gigamail.nl/
+
+          follow_request 'Public HTTPS apex' https://gigamail.nl/
+          follow_request 'Public HTTP apex' http://gigamail.nl/
+          follow_request 'Public HTTPS www' https://www.gigamail.nl/
+          follow_request 'Public HTTP www' http://www.gigamail.nl/
+
+          one_request 'Origin HTTPS apex with Host and SNI' --insecure --resolve gigamail.nl:443:37.148.194.24 https://gigamail.nl/
+          one_request 'Origin HTTP apex with Host' --resolve gigamail.nl:80:37.148.194.24 http://gigamail.nl/
+          one_request 'Origin HTTPS www with Host and SNI' --insecure --resolve www.gigamail.nl:443:37.148.194.24 https://www.gigamail.nl/
+          one_request 'Origin HTTP www with Host' --resolve www.gigamail.nl:80:37.148.194.24 http://www.gigamail.nl/
+          one_request 'Origin HTTP by IP' http://37.148.194.24/
+          one_request 'Origin HTTPS by IP' --insecure https://37.148.194.24/
+
+          follow_request 'Origin HTTPS apex with Host and SNI' --insecure --resolve gigamail.nl:443:37.148.194.24 https://gigamail.nl/
+          follow_request 'Origin HTTP apex with Host' --insecure --resolve gigamail.nl:80:37.148.194.24 --resolve gigamail.nl:443:37.148.194.24 http://gigamail.nl/
+          follow_request 'Origin HTTPS www with Host and SNI' --insecure --resolve www.gigamail.nl:443:37.148.194.24 https://www.gigamail.nl/
+          follow_request 'Origin HTTP www with Host' --insecure --resolve www.gigamail.nl:80:37.148.194.24 --resolve www.gigamail.nl:443:37.148.194.24 http://www.gigamail.nl/
+
+          echo
+          echo '===== Login-page URL references: public apex ====='
+          curl --silent --show-error --location --max-redirs 10 --connect-timeout 10 --max-time 60 \
+            https://gigamail.nl/ \
+            | tr '\n' ' ' \
+            | grep -Eio '<(form|base)[^>]*>|(action|href|src)=["'"'][^"'"']+["'"']|https?://[^"'"' <>]+' \
+            | head -n 120 || true
+
+          echo
+          echo '===== Login-page URL references: public www ====='
+          curl --silent --show-error --location --max-redirs 10 --connect-timeout 10 --max-time 60 \
+            https://www.gigamail.nl/ \
+            | tr '\n' ' ' \
+            | grep -Eio '<(form|base)[^>]*>|(action|href|src)=["'"'][^"'"']+["'"']|https?://[^"'"' <>]+' \
+            | head -n 120 || true
+
+          echo
+          echo '===== Known MDaemon endpoint checks ====='
+          for path in \
+            '/WorldClient.dll' \
+            '/WorldClient.dll?View=Logon' \
+            '/WorldClient.dll?View=Main' \
+            '/WorldClient.dll?View=Logon&Redirect=Yes' \
+            '/favicon.ico' \
+            '/robots.txt' \
+            '/cdn-cgi/trace'; do
+            one_request "Public apex ${path}" "https://gigamail.nl${path}"
+          done
+
+          echo
+          echo '===== Public TLS certificate summary ====='
+          timeout 20 openssl s_client -connect gigamail.nl:443 -servername gigamail.nl </dev/null 2>/dev/null \
+            | openssl x509 -noout -subject -issuer -dates -ext subjectAltName || true
+
+          echo
+          echo '===== Origin TLS certificate summary ====='
+          timeout 20 openssl s_client -connect 37.148.194.24:443 -servername gigamail.nl </dev/null 2>/dev/null \
+            | openssl x509 -noout -subject -issuer -dates -ext subjectAltName || true
